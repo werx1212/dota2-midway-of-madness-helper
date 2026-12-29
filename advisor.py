@@ -71,6 +71,9 @@ INCOME_SPREAD = 1.5      # доход за босса или пропущенн�
 USELESS_HOST = 0.5
 MAIN_TRINKET_WEIGHT = 0.8  # но примочка на способность, на которой держится сборка, важнее детали
 GENERAL_WEIGHT = 0.5     # предмет популярен на герое, но не входит в выбранную сборку
+LATE_READS = 5           # на столько чтений инвентарь может опередить учёт покупки
+GOLD_TICKS = 3           # столько золота могло капнуть между чтениями
+RECIPE_RISE = 1.05       # рецепт мог немного подорожать после патча
 NOTED_WINS = 10          # с такой поправки по победам говорим о ней в пояснении
 SOUVENIR_VALUE = 60      # сувенир, на котором держится сборка
 NEXT_SOUVENIRS = (50, 45, 40)  # следующие по популярности сувениры сборки
@@ -220,6 +223,9 @@ class Knowledge:
             targets.update(all_boots)  # ботинки от сборки почти не зависят
         for item, share in targets.items():  # больше чем вдвое не поднимаем: редкий предмет герою может не подходить
             targets[item] = max(share + min(self.item_wins.get(item, 0), share), 0)
+        built = {part for item in owned for part in self.all_parts(item)}
+        for item in built.intersection(targets):  # уже внутри собранного: второй раз не нужно
+            del targets[item]
         targets.update(self.souvenirs(hero_name, build))
         return targets
 
@@ -333,13 +339,37 @@ class Knowledge:
             if len(parts) > 1 and len(parts) > len(self.parts.get(goal, [])):
                 self.parts[goal] = parts
 
+    def between(self, target, owned):
+        """Купленные предметы, которые сами состоят из деталей target: Yasha and Kaya на пути к Trident."""
+        parts = set(self.parts.get(target, []))
+        return [item for item in owned if item != target and self.parts.get(item) and parts.issuperset(self.parts[item])]
+
+    def missing(self, target, owned):
+        """Каких деталей ещё нет. Деталь внутри промежуточного предмета тоже считается купленной."""
+        inside = {part for item in self.between(target, owned) for part in self.parts[item]}
+        return [part for part in self.parts.get(target, []) if part not in owned and part not in inside]
+
+    def used_up(self, target, owned):
+        """Что из купленного ушло на сборку target."""
+        used, queue = self.between(target, owned), []
+        inside = {part for item in used for part in self.parts[item]}
+        queue += [part for part in self.parts.get(target, []) if part not in inside]
+        while queue:
+            part = queue.pop()
+            if part in owned:
+                used.append(part)
+            else:
+                queue += self.parts.get(part, [])
+        return set(used)
+
     def _add(self, result, item, value, target, owned):
         if value > result.get(item, (0, ""))[0]:
             result[item] = (value, target)
         parts = self.parts.get(item, [])
-        ready = sum(part in owned for part in parts) / max(len(parts), 1)
+        missing = self.missing(item, owned)
+        ready = 1 - len(missing) / max(len(parts), 1)
         for part in parts:
-            if part not in owned:
+            if part in missing:
                 self._add(result, part, value * (COMPONENT_WEIGHT + PROGRESS_WEIGHT * ready), target, owned)
 
 
@@ -392,6 +422,7 @@ class Screen:
         self.backpack = {}     # {место: {предмет: сходство}} для занятых ячеек рюкзака
         self.sockets = None    # {предмет: сколько пустых ячеек}, None если точки видны не у всех предметов
         self.waiting = False   # купленная примочка ждёт справа от инвентаря
+        self.pictures = None   # предметы, картинки которых программа знает
         self.unknown = None    # неузнанные места, None если инвентаря не видно
         self.covered = False   # лавку закрыла всплывающая подсказка
         self.souvenirs = []    # взятые сувениры, узнанные по значкам
@@ -597,6 +628,7 @@ def read_screen(boxes, image, knowledge, digits, icons):
         screen.offers = []  # случайное совпадение в бою или в подсказке
     if screen.hero:
         screen.cells, screen.unknown = read_inventory(image, icons)
+        screen.pictures = set(icons.known)
         screen.inventory = list(screen.cells.values())
         sockets = read_sockets(image, screen.cells)
         if not screen.unknown and set(sockets) == {place for place in screen.cells if place[0] < 2}:
@@ -1078,6 +1110,23 @@ def advise(knowledge, hero, build, gold, screen, owned, reroll_price, income=Non
     return Advice(". ".join(lines), steps, rated, saving)
 
 
+def unnamed_column(spent, shop, now, knowledge):
+    """Предмет, купленный целиком из колонки, название которой не прочиталось: узнаём по деталям и цене."""
+    left = {o.name for o in now.offers if o.price and not o.goal}
+    loose = {o.name: o for o in shop.offers if o.kind == "offer" and not o.goal and not o.is_trinket and (o.price or o.owned)}
+    found = []
+    for target, parts in knowledge.parts.items():
+        recipe = knowledge.recipe_costs.get(target)
+        if len(parts) < 2 or recipe is None or target in shop.totals or not all(part in loose for part in parts):
+            continue
+        prices = sum(loose[part].price or 0 for part in parts)
+        if prices and not left.intersection(parts) and 0 <= spent - prices - recipe <= recipe * (RECIPE_RISE - 1):
+            whole = Offer(target, None, spent, target)
+            whole.kind = "column"
+            found.append(whole)
+    return found if len(found) == 1 else []
+
+
 def find_purchase(spent, shop, now):
     """Что из прежней лавки куплено на такую сумму. Если вариантов несколько, только то, что есть во всех."""
     if not spent:
@@ -1447,6 +1496,7 @@ class App:
         self.owned = []
         self.screen = Screen()
         self.shop, self.last_view, self.places = Screen(), None, {}
+        self.reads, self.bought, self.appeared = 0, {}, {}  # чтений инвентаря; когда куплено; когда появилось само
         self.sockets = self.sockets_seen = (None, False)  # (пустые ячейки по предметам, ждёт ли примочка)
         self.waiting, self.waits = None, 0
         self.covered_gold = None  # золото на прошлом кадре, закрытом подсказкой
@@ -1697,7 +1747,9 @@ class App:
 
     def note_purchase(self, spent, shop, now):
         """По потраченному узнаёт, что купили. За одно чтение бывает и несколько покупок подряд."""
-        found = find_purchase(spent, shop, now)
+        found = find_purchase(spent, shop, now) or unnamed_column(spent, shop, now, self.knowledge)
+        if not found and spent > 0 and spent != shop.reroll:  # пока читали, могло капнуть золото
+            found = next(filter(None, (find_purchase(spent + tick, shop, now) for tick in range(1, GOLD_TICKS + 1))), [])
         if spent > 0:
             self.log(self.journal.write("buy", spent=spent, items=[offer.name for offer in found], **self.state()))
         for offer in found:
@@ -1713,6 +1765,7 @@ class App:
                 self.assemble(offer.name)
             elif offer.name not in self.owned:
                 self.owned.append(offer.name)
+                self.bought[offer.name] = self.reads
                 left = [name for name, _ in now.goals]
                 for target, parts in self.knowledge.parts.items():
                     if target in shop.totals and target not in left and all(part in self.owned for part in parts):
@@ -1739,12 +1792,13 @@ class App:
         self.save_config()
 
     def assemble(self, target):
-        parts = self.knowledge.parts.get(target, [])
-        self.owned = [item for item in self.owned if item not in parts and item != target] + [target]
+        used = self.knowledge.used_up(target, self.owned)
+        self.owned = [item for item in self.owned if item not in used and item != target] + [target]
+        self.bought[target] = self.reads
 
     def sync_owned(self, screen):
         """В лавке у купленных деталей подписано «Есть у вас», у остальных стоит цена. Остальное видно в инвентаре."""
-        if screen.unknown is not None:
+        if screen.unknown is not None and screen.hero in (None, self.hero.get()):  # у союзника свой инвентарь
             view = screen.cells, screen.unknown
             if view == self.last_view:  # два одинаковых чтения подряд
                 self.read_cells(screen)
@@ -1760,24 +1814,45 @@ class App:
         if ready:
             self.assemble(max(ready, key=lambda target: len(self.knowledge.parts[target])))
         self.owned = [item for item in self.owned if item not in missing]
-        self.owned += [name for name in sorted(have) if name not in self.owned]
+        for name in sorted(have - set(self.owned)):
+            self.assemble(name)  # если это собранный предмет, его детали уже внутри
 
     def read_cells(self, screen):
         """Сверяет купленное с инвентарём. Предмет на перезарядке затемнён: помним, что лежало на этом месте."""
-        for place in screen.unknown:
+        self.reads += 1
+        cells, unknown = dict(screen.cells), set(screen.unknown)
+        for place in sorted(unknown):
             name = self.places.get(place)
             if place in screen.backpack:  # в рюкзаке ищем только то, что было куплено и пропало из инвентаря
                 scores = {item: score for item, score in screen.backpack[place].items()
-                          if item in self.owned and item not in screen.cells.values()}
+                          if item in self.owned and item not in cells.values()}
                 name = max(scores, key=scores.get, default=None)
                 name = name if name and scores[name] >= BACKPACK_MATCH else None
-            if name and name not in screen.cells.values():
-                screen.cells = {**screen.cells, place: name}
-        self.places = dict(screen.cells)
-        seen = list(dict.fromkeys(self.places.values()))
-        if not screen.unknown - set(self.places):
+            if name in self.owned and name not in cells.values():  # проданное и ушедшее на сборку не возвращаем
+                cells[place] = name
+        # Картинку купленного предмета программа может не знать: тогда он не узнан или принят за чужой.
+        hidden = [item for item in self.owned if item in self.bought and item not in cells.values()
+                  and screen.pictures is not None and item not in screen.pictures]
+        for item in reversed(hidden):
+            places = [place for place in sorted(unknown) if place not in cells]
+            strange = {place: self.appeared.get(name, self.reads) for place, name in cells.items()
+                       if place[0] < 2 and name not in self.bought}
+            places += [place for place in sorted(strange, key=strange.get, reverse=True)
+                       if strange[place] >= self.bought[item] - LATE_READS]
+            if places:
+                wrong = cells.get(places[0])
+                self.owned = [name for name in self.owned if name != wrong]
+                self.appeared.pop(wrong, None)
+                cells[places[0]] = item
+        screen.cells = self.places = cells
+        seen = list(dict.fromkeys(cells.values()))
+        if not unknown - set(cells):
             self.owned = [item for item in self.owned if item in seen or item in self.knowledge.souvenir_prices]
-        self.owned += [name for name in seen if name not in self.owned]
+        for name in seen:
+            if name not in self.owned:
+                self.owned.append(name)
+                self.appeared[name] = self.reads
+        self.bought = {name: read for name, read in self.bought.items() if name in self.owned}
 
     def draw_overlay(self):
         if self.overlay is None:
@@ -1864,8 +1939,7 @@ class App:
 
     def add_owned(self, name):
         # Компоненты, из которых собран предмет, из списка уходят.
-        self.owned = [item for item in self.owned if item not in self.knowledge.parts.get(name, [])]
-        self.owned.append(name)
+        self.assemble(name)
         self.render()
 
     def remove_owned(self, name):
@@ -1877,6 +1951,7 @@ class App:
         self.owned, self.trinkets, self.act = [], [], 1
         self.hero_sure, self.other_hero = False, (None, 0)
         self.shop, self.last_view, self.places = Screen(), None, {}
+        self.reads, self.bought, self.appeared = 0, {}, {}  # чтений инвентаря; когда куплено; когда появилось само
         self.sockets = self.sockets_seen = (None, False)  # (пустые ячейки по предметам, ждёт ли примочка)
         self.waiting, self.waits = None, 0
         self.income, self.shop_earned, self.fighting = None, 0, False
