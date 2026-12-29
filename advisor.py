@@ -71,6 +71,7 @@ INCOME_SPREAD = 1.5      # доход за босса или пропущенн�
 USELESS_HOST = 0.5
 MAIN_TRINKET_WEIGHT = 0.8  # но примочка на способность, на которой держится сборка, важнее детали
 GENERAL_WEIGHT = 0.5     # предмет популярен на герое, но не входит в выбранную сборку
+NO_SOCKETS = {"Fragile Egg"}  # вещи без ячеек
 LATE_READS = 5           # на столько чтений инвентарь может опередить учёт покупки
 GOLD_TICKS = 3           # столько золота могло капнуть между чтениями
 RECIPE_RISE = 1.05       # рецепт мог немного подорожать после патча
@@ -142,6 +143,8 @@ class Knowledge:
         self.souvenir_prices = data["souvenir_prices"]
         self.costs, self.recipe_costs = data["costs"], data["recipe_costs"]
         self.item_wins = data.get("item_wins", {})  # поправки по победам, считает train_items.py
+        self.filled = {}   # {купленный предмет: сколько в нём примочек видно в инвентаре}
+        self.carried = {}  # {купленный предмет: примочки, про которые программа знает}
         self.boots = {name for hero in self.heroes.values() for source in (hero, *hero["builds"])
                       for name in source["boots"]} | {"Power Treads", "Phase Boots", "Arcane Boots", "Tranquil Boots"}
         items = set(self.parts) | set(self.prices) | set(self.souvenir_prices) | set(data["item_names"])
@@ -261,7 +264,7 @@ class Knowledge:
 
     def started(self, hero_name, build, owned):
         """Что можно достроить из купленного вне сборки: [(предмет, очки)]. Чем больше уже вложено, тем ценнее."""
-        extra, result = {item for _, item in self.spare(hero_name, build, owned)}, []
+        extra, result = {item for _, item in self.spare(hero_name, build, owned, trinkets=False)}, []
         for target, parts in self.parts.items():
             if target in owned or not extra.intersection(parts):
                 continue
@@ -304,13 +307,19 @@ class Knowledge:
             return None
         return sum(parts) + self.recipe_costs[item]
 
-    def spare(self, hero_name, build, owned):
+    def precious(self, build, item):
+        """Есть ли в предмете примочка, с которой жалко расстаться. Про незнакомую примочку думаем, что есть."""
+        known = self.carried.get(item, [])
+        return (any(self.trinket_value(build, trinket) >= LOOSE_VALUE for trinket in known)
+                or self.filled.get(item, 0) > len(known))
+
+    def spare(self, hero_name, build, owned, trinkets=True):
         """Купленное, которое сборке не нужно или уже не нужно: [(сколько вернут, предмет)], от дешёвых."""
         kept = {*build["items"], *build["boots"], *self.boots, *self.souvenir_prices, "Fragile Egg"}
         kept.update(item for item, share in self.heroes[hero_name]["items"].items() if share * GENERAL_WEIGHT >= MIN_VALUE)
         result = []
         for item in owned:
-            if item in kept or not self.cost(item):
+            if item in kept or not self.cost(item) or trinkets and self.precious(build, item):
                 continue
             # Деталь нужна, пока не собрано то, куда она идёт: у готового Аганима деталей больше не просим.
             rest = [other for other in owned if other != item]
@@ -420,7 +429,9 @@ class Screen:
         self.slots = []        # предметы инвентаря на экране вставки
         self.inventory, self.cells = [], {}  # предметы списком и по местам
         self.backpack = {}     # {место: {предмет: сходство}} для занятых ячеек рюкзака
-        self.sockets = None    # {предмет: сколько пустых ячеек}, None если точки видны не у всех предметов
+        self.dots = {}         # {место в инвентаре: (пустых ячеек, занятых)}
+        self.sockets = None    # {предмет: сколько пустых ячеек}, None если их не видно
+        self.unread = 0        # у скольких предметов ячеек не видно: тогда нельзя говорить, что мест нет
         self.waiting = False   # купленная примочка ждёт справа от инвентаря
         self.pictures = None   # предметы, картинки которых программа знает
         self.unknown = None    # неузнанные места, None если инвентаря не видно
@@ -431,6 +442,19 @@ class Screen:
         self.picking = False    # выбор героя или улучшений перед забегом
         self.entrance = False   # вступление, первый бесплатный сувенир
         self.last_shop = False  # дальше только гранд-финал, копить незачем
+
+    def count_sockets(self, dots):
+        """Раскладывает точки ячеек по предметам. Возвращает {предмет: сколько в нём примочек}."""
+        items = {place: name for place, name in self.cells.items() if place[0] < 2 and name not in NO_SOCKETS}
+        nameless = {place for place in self.unknown or () if place[0] < 2} - set(self.cells)
+        read = [place for place in items if place in dots]
+        self.unread = len(items) - len(read) + len(nameless)
+        self.sockets, filled = {} if read or not self.unread else None, {}
+        for place in read:
+            name, (empty, full) = items[place], dots[place]
+            self.sockets[name] = self.sockets.get(name, 0) + empty
+            filled[name] = filled.get(name, 0) + full
+        return filled
 
     @property
     def look(self):
@@ -443,7 +467,7 @@ class Screen:
     def key(self):
         slots = [(slot.name, slot.empty, slot.filled) for slot in self.slots]
         return (self.free, self.reroll, [offer.key for offer in self.offers], self.totals, self.lives, self.life_price,
-                self.inserting, slots, self.inventory, self.pinned, self.act, self.sockets, self.waiting)
+                self.inserting, slots, self.inventory, self.pinned, self.act, self.sockets, self.unread, self.waiting)
 
 
 def last_number(text):
@@ -630,12 +654,7 @@ def read_screen(boxes, image, knowledge, digits, icons):
         screen.cells, screen.unknown = read_inventory(image, icons)
         screen.pictures = set(icons.known)
         screen.inventory = list(screen.cells.values())
-        sockets = read_sockets(image, screen.cells)
-        if not screen.unknown and set(sockets) == {place for place in screen.cells if place[0] < 2}:
-            screen.sockets = {}
-            for place, empty in sockets.items():
-                name = screen.cells[place]
-                screen.sockets[name] = screen.sockets.get(name, 0) + empty
+        screen.dots = read_sockets(image, {place for place in {*screen.cells, *(screen.unknown or ())} if place[0] < 2})
         screen.waiting = has_waiting_trinket(image)
         screen.backpack = {place: backpack_scores(image, icons, place[1]) for place in screen.unknown or () if place[0] == 2}
     screen.offers.sort(key=lambda o: (o.box[0] // (200 * unit), o.box[1]))
@@ -678,6 +697,8 @@ def trinket_place(knowledge, hero, build, screen, owned):
     free = free_places(knowledge, hero, build, screen)
     if len(free) > screen.waiting:  # первую ячейку займёт та, что уже ждёт
         return "now", free[screen.waiting]
+    if screen.unread:
+        return None
     future = next_item(knowledge, build, owned)
     if screen.waiting or screen.last_shop or not future:
         return "none", None
@@ -761,7 +782,8 @@ def title(offer):
 def candidates(knowledge, hero, build, screen, owned, offers):
     """Всё, что можно купить: [(очки, товар, пояснение)]. Кроме отдельных товаров это колонка целиком и жизнь."""
     part = Screen()
-    part.offers, part.sockets, part.waiting, part.last_shop = offers, screen.sockets, screen.waiting, screen.last_shop
+    part.offers, part.last_shop = offers, screen.last_shop
+    part.sockets, part.unread, part.waiting = screen.sockets, screen.unread, screen.waiting
     rated = judge(knowledge, hero, build, part, owned)
     result = [(value, offer, note) for offer, (value, note) in zip(offers, rated)]
     values, wanted = knowledge.values(hero, build, owned), knowledge.wanted(hero, build)
@@ -1497,7 +1519,8 @@ class App:
         self.screen = Screen()
         self.shop, self.last_view, self.places = Screen(), None, {}
         self.reads, self.bought, self.appeared = 0, {}, {}  # чтений инвентаря; когда куплено; когда появилось само
-        self.sockets = self.sockets_seen = (None, False)  # (пустые ячейки по предметам, ждёт ли примочка)
+        self.dots, self.dot_items, self.dots_seen, self.trinket_waits = {}, {}, None, False  # см. note_sockets
+        self.knowledge.filled, self.knowledge.carried = {}, {}
         self.waiting, self.waits = None, 0
         self.covered_gold = None  # золото на прошлом кадре, закрытом подсказкой
         self.income, self.shop_earned, self.fighting = None, 0, False
@@ -1709,12 +1732,14 @@ class App:
         if screen.hero != self.hero.get():  # щёлкнули по союзнику, и внизу его предметы
             screen.sockets, screen.waiting = None, False
             return
-        seen, self.sockets_seen = self.sockets_seen, (screen.sockets, screen.waiting)
-        if screen.sockets is not None and seen == self.sockets_seen:
-            self.sockets = seen
-        names = {name for place, name in screen.cells.items() if place[0] < 2}
-        known = self.sockets[0] is not None and set(self.sockets[0]) == names
-        screen.sockets, screen.waiting = self.sockets if known else (None, False)
+        seen, self.dots_seen = self.dots_seen, (screen.cells, screen.dots, screen.waiting)
+        if seen == self.dots_seen:
+            same = {place: dots for place, dots in self.dots.items() if self.dot_items.get(place) == screen.cells.get(place)}
+            self.dots, self.dot_items, self.trinket_waits = {**same, **screen.dots}, dict(screen.cells), screen.waiting
+        elif self.dot_items != screen.cells:  # вещи переложили или купили новую: прежнее уже не верно
+            self.dots = {}
+        screen.waiting = self.trinket_waits
+        self.knowledge.filled = screen.count_sockets(self.dots)
 
     def note_trinket(self, screen):
         """Запоминает примочку, когда просят выбрать ячейку. Один и тот же экран читается много раз."""
@@ -1756,11 +1781,14 @@ class App:
             if offer.kind == "life" or offer.is_trinket:
                 continue  # примочку запомнит экран вставки
             if offer.kind == "column":
-                self.trinkets += [o.trinket for o in shop.offers if o.goal == offer.name and o.trinket and not o.owned]
+                fresh = [o.trinket for o in shop.offers if o.goal == offer.name and o.trinket and not o.owned]
+                self.trinkets += fresh
                 self.assemble(offer.name)
+                self.carry(offer.name, fresh)
                 continue
             if offer.trinket:
                 self.trinkets.append(offer.trinket)
+                self.carry(offer.name, [offer.trinket])
             if offer.kind == "craft":
                 self.assemble(offer.name)
             elif offer.name not in self.owned:
@@ -1791,8 +1819,15 @@ class App:
         self.config["journal"] = self.journal.on = self.journal_on.get()
         self.save_config()
 
+    def carry(self, item, trinkets):
+        """Запоминает, какие примочки стоят на предмете."""
+        if trinkets:
+            self.knowledge.carried[item] = self.knowledge.carried.get(item, []) + trinkets
+
     def assemble(self, target):
         used = self.knowledge.used_up(target, self.owned)
+        for part in used:  # при сборке примочки переходят в новый предмет
+            self.carry(target, self.knowledge.carried.pop(part, []))
         self.owned = [item for item in self.owned if item not in used and item != target] + [target]
         self.bought[target] = self.reads
 
@@ -1853,6 +1888,7 @@ class App:
                 self.owned.append(name)
                 self.appeared[name] = self.reads
         self.bought = {name: read for name, read in self.bought.items() if name in self.owned}
+        self.knowledge.carried = {name: found for name, found in self.knowledge.carried.items() if name in self.owned}
 
     def draw_overlay(self):
         if self.overlay is None:
@@ -1952,7 +1988,8 @@ class App:
         self.hero_sure, self.other_hero = False, (None, 0)
         self.shop, self.last_view, self.places = Screen(), None, {}
         self.reads, self.bought, self.appeared = 0, {}, {}  # чтений инвентаря; когда куплено; когда появилось само
-        self.sockets = self.sockets_seen = (None, False)  # (пустые ячейки по предметам, ждёт ли примочка)
+        self.dots, self.dot_items, self.dots_seen, self.trinket_waits = {}, {}, None, False  # см. note_sockets
+        self.knowledge.filled, self.knowledge.carried = {}, {}
         self.waiting, self.waits = None, 0
         self.income, self.shop_earned, self.fighting = None, 0, False
         self.counter = GoldCounter()
@@ -2041,6 +2078,7 @@ def check_image(path, hero, build_name, gold, owned):
     print(f"Время: {time.perf_counter() - started:.2f} с")
     hero, gold = hero or screen.hero, screen.gold if gold is None else gold
     owned = owned or screen.inventory
+    knowledge.filled = screen.count_sockets(screen.dots)
     if hero not in knowledge.heroes:
         sys.exit(f"Нет такого героя: {hero}")
     build = knowledge.build(hero, build_name)

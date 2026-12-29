@@ -39,7 +39,7 @@ class Journal:
                   for offer in screen.offers]
         data = {**state, "free": bool(screen.free), "reroll": screen.reroll, "lives": screen.lives,
                 "life_price": screen.life_price, "totals": screen.totals, "pinned": sorted(screen.pinned),
-                "sockets": screen.sockets, "waiting": screen.waiting, "offers": offers, "advice": advice}
+                "sockets": screen.sockets, "unread": screen.unread, "waiting": screen.waiting, "offers": offers, "advice": advice}
         if data == self.last:
             return True
         self.last = data
