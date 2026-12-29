@@ -147,7 +147,7 @@ def read_dot(image, x, y, unit):
         (distance >= 3.4) & (distance <= 5.6) & (columns >= 0) & (rows >= 0) & (columns + rows >= 4))
     for dx in (0, 1, -1):
         for dy in (1, 0, -1):
-            patch = crop(image, (x + dx - 8.5) * unit, (y + dy - 8.5) * unit, (x + dx + 8.5) * unit, (y + dy + 8.5) * unit)
+            patch = crop(image, (x + dx - 8) * unit, (y + dy - 8) * unit, (x + dx + 9) * unit, (y + dy + 9) * unit)
             if patch is None:
                 return None
             patch = cv2.resize(patch, (17, 17), interpolation=cv2.INTER_AREA).astype(int)
@@ -161,7 +161,7 @@ def read_dot(image, x, y, unit):
 
 
 def read_sockets(image, places):
-    """places: {(ряд, столбец): предмет} из read_inventory. Возвращает {место: сколько пустых ячеек}, где точки видны."""
+    """places: {(ряд, столбец): предмет} из read_inventory. Возвращает {место: (пустых ячеек, занятых)}, где точки видны."""
     height, width = image.shape[:2]
     unit, result = height / 1440, {}
     for row, column in places:
@@ -174,7 +174,7 @@ def read_sockets(image, places):
                 break
             states.append(state)
         if states:
-            result[row, column] = states.count("empty")
+            result[row, column] = states.count("empty"), states.count("filled")
     return result
 
 
